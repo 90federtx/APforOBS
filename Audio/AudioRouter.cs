@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using NAudio.CoreAudioApi;
+using NAudio.CoreAudioApi.Interfaces;
 using NAudio.Wave;
 
 namespace APforOBS.Audio;
@@ -11,7 +12,19 @@ public sealed class AudioDeviceItem
     public bool IsVirtualCable =>
         FriendlyName.Contains("CABLE", StringComparison.OrdinalIgnoreCase) ||
         FriendlyName.Contains("VoiceMeeter", StringComparison.OrdinalIgnoreCase) ||
-        FriendlyName.Contains("Virtual", StringComparison.OrdinalIgnoreCase);
+        FriendlyName.Contains("Voicemod", StringComparison.OrdinalIgnoreCase);
+
+    public int VirtualPriority
+    {
+        get
+        {
+            if (FriendlyName.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase)) return 0;
+            if (FriendlyName.Contains("CABLE", StringComparison.OrdinalIgnoreCase)) return 1;
+            if (FriendlyName.Contains("VoiceMeeter", StringComparison.OrdinalIgnoreCase)) return 2;
+            if (FriendlyName.Contains("Voicemod", StringComparison.OrdinalIgnoreCase)) return 3;
+            return 99;
+        }
+    }
 
     public override string ToString() => IsVirtualCable ? $"[Virtuale] {FriendlyName}" : FriendlyName;
 }
@@ -64,17 +77,92 @@ public sealed class AudioRouter : IDisposable
     }
 
     /// <summary>
-    /// Finds the running Apple Music process on Windows (AppleMusic.exe or AMPLibraryAgent.exe).
+    /// Finds the Apple Music process that is actively producing audio.
+    /// On Windows, Apple Music routes playback through AMPLibraryAgent.exe (a separate
+    /// process tree under svchost.exe), so we inspect active WASAPI sessions first.
     /// </summary>
     public static Process? FindAppleMusicProcess()
     {
-        string[] candidateNames = ["AppleMusic", "AMPLibraryAgent", "iTunes"];
+        string[] candidateNames = ["AMPLibraryAgent", "AppleMusic", "iTunes"];
+
+        // Tier 1: Inspect active WASAPI render sessions and pick the matching process with audio activity
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+
+            uint bestPid = 0;
+            float bestPeak = -1f;
+            bool bestIsAmpAgent = false;
+
+            foreach (var dev in devices)
+            {
+                try
+                {
+                    var sessions = dev.AudioSessionManager.Sessions;
+                    for (int i = 0; i < sessions.Count; i++)
+                    {
+                        var session = sessions[i];
+                        uint pid = session.GetProcessID;
+                        if (pid == 0) continue;
+
+                        string? procName = null;
+                        try
+                        {
+                            using var p = Process.GetProcessById((int)pid);
+                            procName = p.ProcessName;
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        if (!candidateNames.Any(n => string.Equals(n, procName, StringComparison.OrdinalIgnoreCase)))
+                            continue;
+
+                        float peak = session.AudioMeterInformation.MasterPeakValue;
+                        bool isActive = session.State == AudioSessionState.AudioSessionStateActive || peak > 0.0001f;
+                        if (!isActive) continue;
+
+                        bool isAmpAgent = string.Equals(procName, "AMPLibraryAgent", StringComparison.OrdinalIgnoreCase);
+                        bool isBetter = bestPid == 0
+                            || peak > bestPeak + 0.0001f
+                            || (Math.Abs(peak - bestPeak) <= 0.0001f && isAmpAgent && !bestIsAmpAgent);
+
+                        if (isBetter)
+                        {
+                            bestPid = pid;
+                            bestPeak = peak;
+                            bestIsAmpAgent = isAmpAgent;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip problematic endpoints
+                }
+                finally
+                {
+                    dev.Dispose();
+                }
+            }
+
+            if (bestPid != 0)
+            {
+                return Process.GetProcessById((int)bestPid);
+            }
+        }
+        catch
+        {
+            // Fall through to Tier 2 process name lookup
+        }
+
+        // Tier 2: Process fallback when playback is paused (AMPLibraryAgent first)
         foreach (var name in candidateNames)
         {
             var procs = Process.GetProcessesByName(name);
             if (procs.Length > 0)
             {
-                // Prefer the process with a main window handle if multiple exist
                 var withWindow = procs.FirstOrDefault(p => p.MainWindowHandle != IntPtr.Zero);
                 var chosen = withWindow ?? procs[0];
                 foreach (var p in procs)
@@ -84,6 +172,7 @@ public sealed class AudioRouter : IDisposable
                 return chosen;
             }
         }
+
         return null;
     }
 

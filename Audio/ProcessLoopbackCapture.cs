@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
@@ -48,84 +49,116 @@ public sealed class ProcessLoopbackCapture : IDisposable
     {
         if (_isCapturing) return;
 
-        var activationParams = new AUDIOCLIENT_ACTIVATION_PARAMS
+        ExceptionDispatchInfo? initError = null;
+        var initThread = new Thread(() =>
         {
-            ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-            ProcessLoopbackParams = new AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS
+            try
             {
-                TargetProcessId = _processId,
-                ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                var activationParams = new AUDIOCLIENT_ACTIVATION_PARAMS
+                {
+                    ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                    ProcessLoopbackParams = new AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS
+                    {
+                        TargetProcessId = _processId,
+                        ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                    }
+                };
+
+                int paramsSize = Marshal.SizeOf<AUDIOCLIENT_ACTIVATION_PARAMS>();
+                IntPtr paramsPtr = Marshal.AllocHGlobal(paramsSize);
+                IntPtr propVariantPtr = Marshal.AllocHGlobal(Marshal.SizeOf<PROPVARIANT>());
+
+                try
+                {
+                    Marshal.StructureToPtr(activationParams, paramsPtr, false);
+
+                    var propVariant = new PROPVARIANT
+                    {
+                        vt = 65, // VT_BLOB
+                        blob = new BLOB
+                        {
+                            cbSize = (uint)paramsSize,
+                            pBlobData = paramsPtr
+                        }
+                    };
+                    Marshal.StructureToPtr(propVariant, propVariantPtr, false);
+
+                    var handler = new ActivateAudioInterfaceCompletionHandler();
+                    int hr = ActivateAudioInterfaceAsync(
+                        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                        IID_IAudioClient,
+                        propVariantPtr,
+                        handler,
+                        out _);
+
+                    Marshal.ThrowExceptionForHR(hr);
+
+                    _audioClient = handler.WaitForAudioClient(TimeSpan.FromSeconds(5));
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(propVariantPtr);
+                    Marshal.FreeHGlobal(paramsPtr);
+                }
+
+                // Initialize IAudioClient in loopback mode with explicit WAVEFORMATEX (48kHz 32-bit IEEE float stereo)
+                var wfx = new WAVEFORMATEX
+                {
+                    wFormatTag = 3, // WAVE_FORMAT_IEEE_FLOAT
+                    nChannels = (ushort)_waveFormat.Channels,
+                    nSamplesPerSec = (uint)_waveFormat.SampleRate,
+                    wBitsPerSample = (ushort)_waveFormat.BitsPerSample,
+                    nBlockAlign = (ushort)_waveFormat.BlockAlign,
+                    nAvgBytesPerSec = (uint)_waveFormat.AverageBytesPerSecond,
+                    cbSize = 0
+                };
+
+                IntPtr formatPtr = Marshal.AllocHGlobal(Marshal.SizeOf<WAVEFORMATEX>());
+                try
+                {
+                    Marshal.StructureToPtr(wfx, formatPtr, false);
+                    long bufferDuration = 200_000; // 20 ms in 100-ns units
+                    uint flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                               | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                               | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+                    int hr = _audioClient.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        flags,
+                        bufferDuration,
+                        0,
+                        formatPtr,
+                        Guid.Empty);
+
+                    Marshal.ThrowExceptionForHR(hr);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(formatPtr);
+                }
+
+                int serviceHr = _audioClient.GetService(IID_IAudioCaptureClient, out object captureObj);
+                Marshal.ThrowExceptionForHR(serviceHr);
+                _captureClient = (IAudioCaptureClient)captureObj;
+
+                int startHr = _audioClient.Start();
+                Marshal.ThrowExceptionForHR(startHr);
             }
+            catch (Exception ex)
+            {
+                initError = ExceptionDispatchInfo.Capture(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "APforOBS-LoopbackInit"
         };
 
-        int paramsSize = Marshal.SizeOf<AUDIOCLIENT_ACTIVATION_PARAMS>();
-        IntPtr paramsPtr = Marshal.AllocHGlobal(paramsSize);
-        IntPtr propVariantPtr = Marshal.AllocHGlobal(Marshal.SizeOf<PROPVARIANT>());
+        initThread.SetApartmentState(ApartmentState.MTA);
+        initThread.Start();
+        initThread.Join();
 
-        try
-        {
-            Marshal.StructureToPtr(activationParams, paramsPtr, false);
-
-            var propVariant = new PROPVARIANT
-            {
-                vt = 65, // VT_BLOB
-                blob = new BLOB
-                {
-                    cbSize = (uint)paramsSize,
-                    pBlobData = paramsPtr
-                }
-            };
-            Marshal.StructureToPtr(propVariant, propVariantPtr, false);
-
-            var handler = new ActivateAudioInterfaceCompletionHandler();
-            int hr = ActivateAudioInterfaceAsync(
-                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-                IID_IAudioClient,
-                propVariantPtr,
-                handler,
-                out _);
-
-            Marshal.ThrowExceptionForHR(hr);
-
-            _audioClient = handler.WaitForAudioClient(TimeSpan.FromSeconds(5));
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(propVariantPtr);
-            Marshal.FreeHGlobal(paramsPtr);
-        }
-
-        // Initialize IAudioClient in loopback mode with our 48kHz 32-bit float stereo format
-        IntPtr formatPtr = Marshal.AllocHGlobal(Marshal.SizeOf<WaveFormat>());
-        try
-        {
-            Marshal.StructureToPtr(_waveFormat, formatPtr, false);
-            long bufferDuration = 200_000; // 20 ms in 100-ns units
-            uint flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-                       | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                       | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-
-            int hr = _audioClient.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                flags,
-                bufferDuration,
-                0,
-                formatPtr,
-                Guid.Empty);
-
-            Marshal.ThrowExceptionForHR(hr);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(formatPtr);
-        }
-
-        int serviceHr = _audioClient.GetService(IID_IAudioCaptureClient, out object captureObj);
-        Marshal.ThrowExceptionForHR(serviceHr);
-        _captureClient = (IAudioCaptureClient)captureObj;
-
-        int startHr = _audioClient.Start();
-        Marshal.ThrowExceptionForHR(startHr);
+        initError?.Throw();
 
         _isCapturing = true;
         _captureThread = new Thread(CaptureLoop)
@@ -134,6 +167,7 @@ public sealed class ProcessLoopbackCapture : IDisposable
             Name = "APforOBS-LoopbackCapture",
             Priority = ThreadPriority.AboveNormal
         };
+        _captureThread.SetApartmentState(ApartmentState.MTA);
         _captureThread.Start();
     }
 
@@ -284,6 +318,23 @@ public sealed class ProcessLoopbackCapture : IDisposable
         public BLOB blob;
     }
 
+    [StructLayout(LayoutKind.Sequential, Pack = 2)]
+    private struct WAVEFORMATEX
+    {
+        public ushort wFormatTag;
+        public ushort nChannels;
+        public uint nSamplesPerSec;
+        public uint nAvgBytesPerSec;
+        public ushort nBlockAlign;
+        public ushort wBitsPerSample;
+        public ushort cbSize;
+    }
+
+    [ComImport]
+    [Guid("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAgileObject { }
+
     [ComImport]
     [Guid("41D949AB-9862-444A-80F6-C261334DA5EB")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -374,7 +425,7 @@ public sealed class ProcessLoopbackCapture : IDisposable
 
     [ComVisible(true)]
     [ClassInterface(ClassInterfaceType.None)]
-    private sealed class ActivateAudioInterfaceCompletionHandler : IActivateAudioInterfaceCompletionHandler
+    private sealed class ActivateAudioInterfaceCompletionHandler : IActivateAudioInterfaceCompletionHandler, IAgileObject
     {
         private readonly TaskCompletionSource<IAudioClient> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

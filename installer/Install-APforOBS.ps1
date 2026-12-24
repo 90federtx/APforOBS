@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Installer automatico per APforOBS (include requisiti: VB-Audio Virtual Cable, .NET se da sorgente, scorciatoie e uninstaller in Windows).
@@ -16,7 +16,7 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
 }
 
 $AppName = "APforOBS"
-$AppVersion = "1.0.0"
+$AppVersion = "1.0.1"
 $InstallDir = Join-Path $env:ProgramFiles $AppName
 $ScriptDir = Split-Path -Parent $PSCommandPath
 $RepoRoot = Split-Path -Parent $ScriptDir

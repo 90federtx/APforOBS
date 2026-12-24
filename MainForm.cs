@@ -22,7 +22,7 @@ public sealed class MainForm : Form
 
     private float _latestPeak;
     private float _smoothedPeak;
-    private bool _userWantsCapture;
+    private bool _userWantsCapture = true;
 
     private static readonly Color BgDark = Color.FromArgb(24, 24, 28);
     private static readonly Color CardDark = Color.FromArgb(34, 34, 40);
@@ -34,9 +34,7 @@ public sealed class MainForm : Form
     public MainForm()
     {
         Text = "APforOBS — Cattura Audio Apple Music per OBS";
-        Size = new Size(520, 460);
-        MinimumSize = new Size(520, 460);
-        MaximumSize = new Size(520, 460);
+        ClientSize = new Size(504, 456);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = BgDark;
         ForeColor = TextPrimary;
@@ -83,7 +81,7 @@ public sealed class MainForm : Form
 
         var subtitleLabel = new Label
         {
-            Text = "Cattura SOLO l'audio di Apple Music tramite WASAPI Process Loopback",
+            Text = "Cattura SOLO l'audio di Apple Music (WASAPI Loopback)",
             Font = new Font("Segoe UI", 8.8f),
             ForeColor = TextMuted,
             AutoSize = true,
@@ -224,6 +222,14 @@ public sealed class MainForm : Form
             ForeColor = TextMuted,
             Location = new Point(20, y + 6)
         };
+        _autoConnectCheck.CheckedChanged += (_, _) =>
+        {
+            if (_autoConnectCheck.Checked && !_router.IsRunning)
+            {
+                _userWantsCapture = true;
+                TryStartCapture(showErrorIfMissing: false);
+            }
+        };
         Controls.Add(_autoConnectCheck);
         y += 34;
 
@@ -280,6 +286,15 @@ public sealed class MainForm : Form
         Activate();
     }
 
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (_autoConnectCheck.Checked && _userWantsCapture && !_router.IsRunning)
+        {
+            TryStartCapture(showErrorIfMissing: false);
+        }
+    }
+
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
@@ -302,7 +317,7 @@ public sealed class MainForm : Form
 
         if (_deviceCombo.Items.Count == 0) return;
 
-        // Restore previous selection, or auto-select a virtual cable if present
+        // Restore previous selection, or auto-select best virtual cable (CABLE Input -> VoiceMeeter -> Voicemod)
         int indexToSelect = 0;
         if (previousId != null)
         {
@@ -311,8 +326,12 @@ public sealed class MainForm : Form
         }
         else
         {
-            int virtualIdx = devices.FindIndex(d => d.IsVirtualCable);
-            if (virtualIdx >= 0) indexToSelect = virtualIdx;
+            var bestVirtual = devices
+                .Select((d, i) => (Device: d, Index: i))
+                .Where(x => x.Device.IsVirtualCable)
+                .OrderBy(x => x.Device.VirtualPriority)
+                .FirstOrDefault();
+            if (bestVirtual.Device != null) indexToSelect = bestVirtual.Index;
         }
 
         _deviceCombo.SelectedIndex = indexToSelect;
@@ -370,27 +389,48 @@ public sealed class MainForm : Form
 
         if (_router.IsRunning && _router.ActiveProcessId.HasValue)
         {
-            // Check if the captured process exited
+            bool exited = false;
             try
             {
                 using var p = Process.GetProcessById(_router.ActiveProcessId.Value);
-                if (p.HasExited)
-                {
-                    _router.Stop();
-                    UpdateUiState();
-                }
+                exited = p.HasExited;
             }
             catch
             {
+                exited = true;
+            }
+
+            if (exited)
+            {
                 _router.Stop();
                 UpdateUiState();
+                return;
+            }
+
+            // Auto-switch if another Apple Music process becomes the active audio producer
+            using var bestProc = AudioRouter.FindAppleMusicProcess();
+            if (bestProc != null && bestProc.Id != _router.ActiveProcessId.Value)
+            {
+                if (_deviceCombo.SelectedItem is AudioDeviceItem selectedDevice)
+                {
+                    try
+                    {
+                        _router.Gain = _volumeTrack.Value / 100f;
+                        _router.Start(bestProc.Id, bestProc.ProcessName, selectedDevice.Id);
+                        UpdateUiState();
+                    }
+                    catch
+                    {
+                        // Keep current capture if switching fails
+                    }
+                }
             }
         }
-        else if (_autoConnectCheck.Checked && (_userWantsCapture || !_router.IsRunning))
+        else if (_autoConnectCheck.Checked && _userWantsCapture)
         {
             // Auto-start when Apple Music is detected and auto-connect is enabled
             using var proc = AudioRouter.FindAppleMusicProcess();
-            if (proc != null && _userWantsCapture)
+            if (proc != null)
             {
                 TryStartCapture(showErrorIfMissing: false);
             }

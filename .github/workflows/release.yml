@@ -64,7 +64,13 @@ jobs:
             if ([string]::IsNullOrWhiteSpace($version)) {
               $version = "1.0.0"
             }
-            $tag = "v$version-build.$env:GITHUB_RUN_NUMBER"
+            $versionTag = "v$version"
+            gh release view $versionTag *> $null
+            if ($LASTEXITCODE -ne 0) {
+              $tag = $versionTag
+            } else {
+              $tag = "$versionTag-build.$env:GITHUB_RUN_NUMBER"
+            }
           }
 
           Write-Host "Publishing release for tag: $tag"
