@@ -1,0 +1,76 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+    paths-ignore:
+      - 'README.md'
+      - '.github/**'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag, e.g. v1.0.1'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish self-contained executable
+        run: |
+          dotnet publish APforOBS.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o dist
+
+      - name: Package installer archive
+        run: |
+          New-Item -ItemType Directory -Path release-pkg -Force | Out-Null
+          Copy-Item -Path "dist\APforOBS.exe" -Destination "release-pkg\" -Force
+          Copy-Item -Path "installer\Install.bat" -Destination "release-pkg\" -Force
+          Copy-Item -Path "installer\Install-APforOBS.ps1" -Destination "release-pkg\" -Force
+          Copy-Item -Path "installer\Uninstall.bat" -Destination "release-pkg\" -Force
+          Copy-Item -Path "installer\Uninstall-APforOBS.ps1" -Destination "release-pkg\" -Force
+          Copy-Item -Path "README.md" -Destination "release-pkg\" -Force
+          Compress-Archive -Path "release-pkg\*" -DestinationPath "APforOBS-win-x64.zip" -Force
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } elseif ($env:GITHUB_REF -like "refs/tags/*") {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            [xml]$proj = Get-Content "APforOBS.csproj"
+            $version = $proj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+            if ([string]::IsNullOrWhiteSpace($version)) {
+              $version = "1.0.0"
+            }
+            $tag = "v$version-build.$env:GITHUB_RUN_NUMBER"
+          }
+
+          Write-Host "Publishing release for tag: $tag"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag APforOBS-win-x64.zip dist/APforOBS.exe --clobber
+          } else {
+            gh release create $tag APforOBS-win-x64.zip dist/APforOBS.exe --title "APforOBS $tag" --generate-notes
+          }

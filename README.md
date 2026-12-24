@@ -3,14 +3,17 @@
 **APforOBS** è un tool leggero in C# (.NET 8) per Windows che cattura **esclusivamente l'audio di Apple Music** utilizzando l'API nativa **WASAPI Process Loopback** (Windows 10 2004+ / Windows 11) e lo reindirizza a un dispositivo audio a tua scelta per usarlo facilmente su **OBS Studio**.
 
 ## Installazione automatica (consigliata)
-Fai doppio clic su **`installer\Install.bat`** (oppure esegui `installer\Install-APforOBS.ps1`).
+1. Scarica **`APforOBS-win-x64.zip`** dall'ultima [GitHub Release](https://github.com/90federtx/APforOBS/releases/latest).
+2. Estrai tutto il contenuto dello ZIP in una cartella.
+3. Fai doppio clic su **`Install.bat`** (o esegui `Install-APforOBS.ps1`).
 
-L'installer fa tutto in automatico:
-1. Compila l'eseguibile **autonomo (self-contained)** così non serve avere .NET installato.
-2. Installa automaticamente **VB-Audio Virtual Cable** (via `winget`, se non è già presente).
-3. Installa `APforOBS.exe` in `C:\Program Files\APforOBS\`.
-4. Crea le scorciatoie sul **Desktop** e nel **Menu Start**.
-5. Registra l'app in **Impostazioni → App installate** di Windows con il relativo **Uninstaller**.
+L'eseguibile **`APforOBS.exe`** è già incluso nello ZIP (self-contained), quindi non serve avere .NET SDK installato né compilare manualmente. L'installer fa tutto in automatico:
+1. Installa automaticamente **VB-Audio Virtual Cable** (via `winget`, se non è già presente).
+2. Installa `APforOBS.exe` in `C:\Program Files\APforOBS\`.
+3. Crea le scorciatoie sul **Desktop** e nel **Menu Start**.
+4. Registra l'app in **Impostazioni → App installate** di Windows con il relativo **Uninstaller**.
+
+> **Nota**: ogni aggiornamento del codice o dell'installer su `main` (o tramite tag `v*`) genera e pubblica automaticamente una nuova Release su GitHub tramite GitHub Actions.
 
 ## Disinstallazione
 Puoi disinstallare **APforOBS** in qualsiasi momento in uno di questi modi:
