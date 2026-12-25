@@ -33,7 +33,9 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "APforOBS — Cattura Audio Apple Music per OBS";
+        var ver = typeof(MainForm).Assembly.GetName().Version;
+        string versionText = ver != null ? $"v{ver.Major}.{ver.Minor}.{ver.Build}" : "";
+        Text = $"APforOBS {versionText} — Cattura Audio Apple Music per OBS";
         ClientSize = new Size(504, 456);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = BgDark;

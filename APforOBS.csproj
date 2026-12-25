@@ -9,7 +9,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>APforOBS</AssemblyName>
     <RootNamespace>APforOBS</RootNamespace>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <Description>Cattura l'audio ESCLUSIVAMENTE da Apple Music tramite WASAPI Process Loopback per OBS Studio</Description>
   </PropertyGroup>
 

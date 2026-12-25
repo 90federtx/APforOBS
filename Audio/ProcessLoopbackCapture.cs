@@ -27,8 +27,6 @@ public sealed class ProcessLoopbackCapture : IDisposable
     private readonly uint _processId;
     private readonly WaveFormat _waveFormat;
 
-    private IAudioClient? _audioClient;
-    private IAudioCaptureClient? _captureClient;
     private Thread? _captureThread;
     private volatile bool _isCapturing;
     private bool _disposed;
@@ -49,9 +47,18 @@ public sealed class ProcessLoopbackCapture : IDisposable
     {
         if (_isCapturing) return;
 
+        using var initDone = new ManualResetEventSlim(false);
         ExceptionDispatchInfo? initError = null;
-        var initThread = new Thread(() =>
+        int bytesPerFrame = _waveFormat.BlockAlign;
+
+        _captureThread = new Thread(() =>
         {
+            IAudioClient? audioClient = null;
+            IAudioCaptureClient? captureClient = null;
+            bool started = false;
+            Exception? captureError = null;
+            bool initSignaled = false;
+
             try
             {
                 var activationParams = new AUDIOCLIENT_ACTIVATION_PARAMS
@@ -89,11 +96,12 @@ public sealed class ProcessLoopbackCapture : IDisposable
                         IID_IAudioClient,
                         propVariantPtr,
                         handler,
-                        out _);
+                        out var asyncOp);
 
                     Marshal.ThrowExceptionForHR(hr);
 
-                    _audioClient = handler.WaitForAudioClient(TimeSpan.FromSeconds(5));
+                    audioClient = handler.WaitForAudioClient(TimeSpan.FromSeconds(5));
+                    GC.KeepAlive(asyncOp);
                 }
                 finally
                 {
@@ -122,7 +130,7 @@ public sealed class ProcessLoopbackCapture : IDisposable
                                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-                    int hr = _audioClient.Initialize(
+                    int hr = audioClient.Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
                         flags,
                         bufferDuration,
@@ -137,117 +145,133 @@ public sealed class ProcessLoopbackCapture : IDisposable
                     Marshal.FreeHGlobal(formatPtr);
                 }
 
-                int serviceHr = _audioClient.GetService(IID_IAudioCaptureClient, out object captureObj);
+                int serviceHr = audioClient.GetService(IID_IAudioCaptureClient, out object captureObj);
                 Marshal.ThrowExceptionForHR(serviceHr);
-                _captureClient = (IAudioCaptureClient)captureObj;
+                captureClient = (IAudioCaptureClient)captureObj;
 
-                int startHr = _audioClient.Start();
+                int startHr = audioClient.Start();
                 Marshal.ThrowExceptionForHR(startHr);
-            }
-            catch (Exception ex)
-            {
-                initError = ExceptionDispatchInfo.Capture(ex);
-            }
-        })
-        {
-            IsBackground = true,
-            Name = "APforOBS-LoopbackInit"
-        };
 
-        initThread.SetApartmentState(ApartmentState.MTA);
-        initThread.Start();
-        initThread.Join();
+                _isCapturing = true;
+                started = true;
+                initSignaled = true;
+                initDone.Set();
 
-        initError?.Throw();
-
-        _isCapturing = true;
-        _captureThread = new Thread(CaptureLoop)
-        {
-            IsBackground = true,
-            Name = "APforOBS-LoopbackCapture",
-            Priority = ThreadPriority.AboveNormal
-        };
-        _captureThread.SetApartmentState(ApartmentState.MTA);
-        _captureThread.Start();
-    }
-
-    private void CaptureLoop()
-    {
-        Exception? error = null;
-        int bytesPerFrame = _waveFormat.BlockAlign;
-        byte[] buffer = new byte[48000 * bytesPerFrame / 10]; // 100ms scratch buffer
-
-        try
-        {
-            while (_isCapturing && _captureClient != null)
-            {
-                int hr = _captureClient.GetNextPacketSize(out uint packetLength);
-                if (hr < 0)
+                // Capture loop on the same MTA thread that created the COM objects
+                byte[] buffer = new byte[48000 * bytesPerFrame / 10]; // 100ms scratch buffer
+                while (_isCapturing)
                 {
-                    Marshal.ThrowExceptionForHR(hr);
-                }
-
-                if (packetLength == 0)
-                {
-                    Thread.Sleep(5);
-                    continue;
-                }
-
-                while (packetLength > 0 && _isCapturing)
-                {
-                    hr = _captureClient.GetBuffer(
-                        out IntPtr dataPtr,
-                        out uint numFramesToRead,
-                        out uint flags,
-                        out _,
-                        out _);
-
+                    int hr = captureClient.GetNextPacketSize(out uint packetLength);
                     if (hr < 0)
                     {
                         Marshal.ThrowExceptionForHR(hr);
                     }
 
-                    try
+                    if (packetLength == 0)
                     {
-                        int byteCount = (int)(numFramesToRead * bytesPerFrame);
-                        if (byteCount > 0)
+                        Thread.Sleep(5);
+                        continue;
+                    }
+
+                    while (packetLength > 0 && _isCapturing)
+                    {
+                        hr = captureClient.GetBuffer(
+                            out IntPtr dataPtr,
+                            out uint numFramesToRead,
+                            out uint flags,
+                            out _,
+                            out _);
+
+                        if (hr < 0)
                         {
-                            if (buffer.Length < byteCount)
-                            {
-                                buffer = new byte[byteCount];
-                            }
-
-                            if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || dataPtr == IntPtr.Zero)
-                            {
-                                Array.Clear(buffer, 0, byteCount);
-                            }
-                            else
-                            {
-                                Marshal.Copy(dataPtr, buffer, 0, byteCount);
-                            }
-
-                            DataAvailable?.Invoke(buffer, byteCount);
+                            Marshal.ThrowExceptionForHR(hr);
                         }
-                    }
-                    finally
-                    {
-                        _captureClient.ReleaseBuffer(numFramesToRead);
-                    }
 
-                    hr = _captureClient.GetNextPacketSize(out packetLength);
-                    if (hr < 0) break;
+                        try
+                        {
+                            int byteCount = (int)(numFramesToRead * bytesPerFrame);
+                            if (byteCount > 0)
+                            {
+                                if (buffer.Length < byteCount)
+                                {
+                                    buffer = new byte[byteCount];
+                                }
+
+                                if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || dataPtr == IntPtr.Zero)
+                                {
+                                    Array.Clear(buffer, 0, byteCount);
+                                }
+                                else
+                                {
+                                    Marshal.Copy(dataPtr, buffer, 0, byteCount);
+                                }
+
+                                DataAvailable?.Invoke(buffer, byteCount);
+                            }
+                        }
+                        finally
+                        {
+                            captureClient.ReleaseBuffer(numFramesToRead);
+                        }
+
+                        hr = captureClient.GetNextPacketSize(out packetLength);
+                        if (hr < 0) break;
+                    }
                 }
             }
-        }
-        catch (Exception ex)
+            catch (Exception ex)
+            {
+                if (!started)
+                {
+                    initError = ExceptionDispatchInfo.Capture(ex);
+                }
+                else
+                {
+                    captureError = ex;
+                }
+            }
+            finally
+            {
+                _isCapturing = false;
+                try { audioClient?.Stop(); } catch { }
+
+                if (captureClient != null)
+                {
+                    try { Marshal.ReleaseComObject(captureClient); } catch { }
+                }
+
+                if (audioClient != null)
+                {
+                    try { Marshal.ReleaseComObject(audioClient); } catch { }
+                }
+
+                if (!initSignaled)
+                {
+                    initDone.Set();
+                }
+
+                if (started)
+                {
+                    RecordingStopped?.Invoke(captureError);
+                }
+            }
+        })
         {
-            error = ex;
-        }
-        finally
+            IsBackground = true,
+            Name = "APforOBS-LoopbackCapture",
+            Priority = ThreadPriority.AboveNormal
+        };
+
+        _captureThread.SetApartmentState(ApartmentState.MTA);
+        _captureThread.Start();
+
+        initDone.Wait();
+
+        if (initError != null)
         {
-            _isCapturing = false;
-            try { _audioClient?.Stop(); } catch { }
-            RecordingStopped?.Invoke(error);
+            _captureThread.Join(1000);
+            _captureThread = null;
+            initError.Throw();
         }
     }
 
@@ -263,18 +287,6 @@ public sealed class ProcessLoopbackCapture : IDisposable
         if (_disposed) return;
         _disposed = true;
         StopRecording();
-
-        if (_captureClient != null)
-        {
-            Marshal.ReleaseComObject(_captureClient);
-            _captureClient = null;
-        }
-
-        if (_audioClient != null)
-        {
-            Marshal.ReleaseComObject(_audioClient);
-            _audioClient = null;
-        }
     }
 
     #region Native Interop
